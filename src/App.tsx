@@ -586,6 +586,28 @@ export default function App() {
     window.setTimeout(() => setFilesExiting(false), 380);
   }, []);
 
+  // A live session dying (network drop, remote reboot, ...) while the file
+  // manager is open would leave it on the "no SSH session" placeholder, so
+  // slide back to the terminal instead. Only the same tab losing its
+  // connection counts: opening the file manager without a session (local
+  // browsing, `?view=files`) must keep working.
+  const previousSession = useRef<{ key: string | null; terminalId: string | null }>({
+    key: null,
+    terminalId: null,
+  });
+  useEffect(() => {
+    const key = activeTab?.key ?? null;
+    const terminalId = activeTab?.status.terminalId ?? null;
+    const previous = previousSession.current;
+    previousSession.current = { key, terminalId };
+    if (view !== "files" || previous.key !== key || previous.terminalId === null) {
+      return;
+    }
+    if (terminalId === null) {
+      closeFiles();
+    }
+  }, [activeTab, closeFiles, view]);
+
   /** Slides the settings drawer out before unmounting it. */
   const closeSettings = useCallback(() => {
     setSettingsClosing(true);

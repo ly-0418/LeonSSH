@@ -39,6 +39,10 @@ try {
   }
 
   & gh release create $tag $exe $setup --title "LeonSSH $version" --notes $Notes
+  if ($LASTEXITCODE -ne 0) {
+    throw "gh release create 失败（退出码 $LASTEXITCODE）：Release $tag 未创建。" +
+      "若提示 tag 未推送，先执行 git push origin $tag"
+  }
   Write-Host "已创建 Release $tag" -ForegroundColor Green
   Write-Host "https://github.com/ly-0418/LeonSSH/releases/latest"
 }

@@ -311,9 +311,6 @@ export function FileManager({
         const element = document.elementFromPoint(upEvent.clientX, upEvent.clientY);
         const target = element instanceof Element ? element.closest("[data-drop-remote]") : null;
         if (target !== null) {
-          void invoke("frontend_error", {
-            message: `drag-drop items=${items.length} dirs=${items.filter((item) => item.isDir).length} first=${items[0]?.name ?? ""} isDir=${String(items[0]?.isDir)}`,
-          });
           void upload(items);
         }
       };
@@ -398,6 +395,22 @@ export function FileManager({
     };
   }, [dropPaths]);
 
+  // A dropped SSH connection swaps the remote pane out from under the pointer:
+  // the pointerup/pointercancel that normally ends a splitter drag or a drag
+  // gesture never arrives then, which used to leave the splitter stuck in its
+  // accent "dragging" colour (and the panes highlighted) until switching views
+  // remounted the whole file manager.
+  useEffect(() => {
+    if (terminalId !== null) {
+      return;
+    }
+    setDragging(false);
+    setDropActive(false);
+    setDropLocalActive(false);
+    queueDragRef.current = null;
+    removeGhost();
+  }, [terminalId]);
+
   // Splitter drag: clamp to a usable range so neither pane can disappear.
   const onSplitterMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (panesRef.current === null) {
@@ -479,6 +492,11 @@ export function FileManager({
         </button>
       )}
 
+      {/* Every child gets its own key: both panes used to use the session id
+          as key, so two siblings shared one key. When that key changed (an SSH
+          connection dropping does exactly that) React lost track of the first
+          child, left its DOM node behind and pushed the splitter into the
+          third grid column, which wrapped the panes onto a second row. */}
       <div
         className={`fm-panes${dragging ? " fm-panes--dragging" : ""}`}
         ref={panesRef}
@@ -486,7 +504,7 @@ export function FileManager({
       >
         <LocalPane
             dropActive={dropLocalActive}
-          key={memoryKey}
+          key={`local:${memoryKey}`}
           persistKey={"fm:" + memoryKey + ":local"}
           initialPath={localPath || initialLocal}
             refreshToken={revision + editorRevision + manualRevision}
@@ -499,6 +517,7 @@ export function FileManager({
           onRowPointerDown={beginDrag}
         />
         <div
+          key="splitter"
           className="fm-splitter"
           role="separator"
           aria-orientation="vertical"
@@ -518,6 +537,7 @@ export function FileManager({
             setDragging(false);
           }}
           onPointerCancel={() => setDragging(false)}
+          onLostPointerCapture={() => setDragging(false)}
           onDoubleClick={() => setSplitPercent(50)}
           title="拖动调整左右宽度（双击恢复 50/50）"
         />
@@ -525,7 +545,7 @@ export function FileManager({
             onRowPointerDown={beginRemoteDrag}
           terminalId={terminalId}
           sessionTitle={sessionTitle}
-          key={memoryKey}
+          key={`remote:${memoryKey}`}
           initialPath={remotePath || undefined}
           persistKey={"fm:" + memoryKey + ":remote"}
           dropActive={dropActive}
@@ -567,6 +587,9 @@ export function FileManager({
           queueDragRef.current = null;
         }}
         onPointerCancel={() => {
+          queueDragRef.current = null;
+        }}
+        onLostPointerCapture={() => {
           queueDragRef.current = null;
         }}
       />

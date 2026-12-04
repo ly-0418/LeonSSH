@@ -19,6 +19,7 @@ import {
 } from "../../lib/ipc/sftp";
 import { ConfirmDialog } from "../dialogs";
 import { FileContextMenu, type FileMenuItem } from "./FileContextMenu";
+import { collectCopyPlan } from "./copyPlan";
 import { baseName, collectDeletePlan } from "./deletePlan";
 import { FileTable } from "./FileTable";
 import { PathBar } from "./PathBar";
@@ -205,9 +206,9 @@ function RemotePaneLoaded({
   const [prompt, setPrompt] = useState<RemotePrompt | null>(null);
   const [pendingDelete, setPendingDelete] = useState<PaneEntry | null>(null);
   const [batchDelete, setBatchDelete] = useState<PaneEntry[] | null>(null);
-  /** Progress of a running batch delete: { done, total, current }. */
+  /** Progress of a running batch delete or copy: { kind, done, total, current }. */
   const [batchProgress, setBatchProgress] = useState<
-    { total: number; done: number; current: string } | null
+    { kind: "delete" | "copy"; total: number; done: number; current: string } | null
   >(null);
   const [opError, setOpError] = useState<string | null>(null);
   const [transferPrompt, setTransferPrompt] = useState<{ entries: PaneEntry[]; mode: "copy" | "move" } | null>(null);
@@ -281,9 +282,7 @@ function RemotePaneLoaded({
         icon: "\uE8C8",
         label: "复制到当前目录",
         onSelect: () => {
-          void run(async () => {
-            await copyRemote(terminalId, entry.path, joinPath(pane.path, `${entry.name} 副本`));
-          });
+          void runCopy([entry], (item) => joinPath(pane.path, `${item.name} 副本`));
         },
       },
       { icon: "\uE8C8", label: "复制到...", onSelect: () => openTransfer([entry], "copy") },
@@ -321,6 +320,70 @@ function RemotePaneLoaded({
     setTransferPrompt({ entries, mode });
   }
 
+  /** Copies the given entries, reporting progress like the batch delete does. */
+  const runCopy = async (
+    targets: PaneEntry[],
+    destinationFor: (entry: PaneEntry) => string,
+  ): Promise<void> => {
+    setOpError(null);
+    setBatchProgress({ kind: "copy", total: 0, done: 0, current: "正在统计文件…" });
+    try {
+      const plan = await collectCopyPlan(
+        targets.map((entry) => ({
+          path: entry.path,
+          to: destinationFor(entry),
+          // A symlinked folder is copied as a link, never expanded.
+          isDir: entry.isDir && !entry.isSymlink,
+        })),
+        (path) => listRemote(terminalId, path),
+        (found) =>
+          setBatchProgress({
+            kind: "copy",
+            total: 0,
+            done: 0,
+            current: `正在统计文件…（已发现 ${found} 项）`,
+          }),
+      );
+      const total = plan.items.length;
+      setBatchProgress({
+        kind: "copy",
+        total,
+        done: 0,
+        current: plan.items[0] !== undefined ? baseName(plan.items[0].from) : "",
+      });
+      for (let index = 0; index < plan.items.length; index += 1) {
+        const item = plan.items[index];
+        flushSync(() =>
+          setBatchProgress({ kind: "copy", total, done: index, current: baseName(item.from) }),
+        );
+        await nextFrame();
+        if (item.isDir) {
+          // The folder may already exist when merging into an existing one.
+          await mkdirRemote(terminalId, item.to).catch(() => undefined);
+        } else {
+          await copyRemote(terminalId, item.from, item.to);
+        }
+        flushSync(() =>
+          setBatchProgress({
+            kind: "copy",
+            total,
+            done: index + 1,
+            current: baseName(item.from),
+          }),
+        );
+        await nextFrame();
+      }
+      setBatchProgress({ kind: "copy", total, done: total, current: "复制完成" });
+      await new Promise((resolve) => window.setTimeout(resolve, 400));
+    } catch (err) {
+      setOpError(toUserMessage(err));
+    } finally {
+      // Copying into the folder that is on screen must show the new entries.
+      await pane.refresh().catch(() => undefined);
+      setBatchProgress(null);
+    }
+  };
+
   /** Runs the pending copy/move for every target, then refreshes the pane. */
   async function submitTransfer() {
     const current = transferPrompt;
@@ -329,15 +392,17 @@ function RemotePaneLoaded({
       return;
     }
     setTransferPrompt(null);
+    if (current.mode === "copy") {
+      await runCopy(current.entries, (item) =>
+        current.entries.length > 1 ? joinPath(target, item.name) : target,
+      );
+      return;
+    }
     await run(async () => {
       for (const item of current.entries) {
         const destination =
           current.entries.length > 1 ? joinPath(target, item.name) : target;
-        if (current.mode === "move") {
-          await renameRemote(terminalId, item.path, destination);
-        } else {
-          await copyRemote(terminalId, item.path, destination);
-        }
+        await renameRemote(terminalId, item.path, destination);
       }
       await pane.refresh();
     });
@@ -372,7 +437,7 @@ function RemotePaneLoaded({
   /** Deletes the given entries one file at a time so progress really moves. */
   const runDeletion = async (targets: PaneEntry[]): Promise<void> => {
     setOpError(null);
-    setBatchProgress({ total: 0, done: 0, current: "正在统计文件…" });
+    setBatchProgress({ kind: "delete", total: 0, done: 0, current: "正在统计文件…" });
     try {
       const plan = await collectDeletePlan(
         targets.map((entry) => ({
@@ -383,26 +448,32 @@ function RemotePaneLoaded({
         (path) => listRemote(terminalId, path),
         (found) =>
           setBatchProgress({
+            kind: "delete",
             total: 0,
             done: 0,
             current: `正在统计文件…（已发现 ${found} 项）`,
           }),
       );
       const total = plan.items.length;
-      setBatchProgress({ total, done: 0, current: plan.items[0] !== undefined ? baseName(plan.items[0].path) : "" });
+      setBatchProgress({
+        kind: "delete",
+        total,
+        done: 0,
+        current: plan.items[0] !== undefined ? baseName(plan.items[0].path) : "",
+      });
       for (let index = 0; index < plan.items.length; index += 1) {
         const item = plan.items[index];
         flushSync(() =>
-          setBatchProgress({ total, done: index, current: baseName(item.path) }),
+          setBatchProgress({ kind: "delete", total, done: index, current: baseName(item.path) }),
         );
         await nextFrame();
         await removeRemote(terminalId, item.path, item.isDir);
         flushSync(() =>
-          setBatchProgress({ total, done: index + 1, current: baseName(item.path) }),
+          setBatchProgress({ kind: "delete", total, done: index + 1, current: baseName(item.path) }),
         );
         await nextFrame();
       }
-      setBatchProgress({ total, done: total, current: "删除完成" });
+      setBatchProgress({ kind: "delete", total, done: total, current: "删除完成" });
       await new Promise((resolve) => window.setTimeout(resolve, 400));
       await pane.refresh();
     } catch (err) {
@@ -561,7 +632,8 @@ function RemotePaneLoaded({
           <div className="modal" role="dialog" aria-modal="true" aria-live="polite">
             <h2 className="modal__title">
               <span className="fm-progress__spinner" aria-hidden="true" />
-              {"  "}正在删除文件
+              {"  "}
+              {batchProgress.kind === "copy" ? "正在复制文件" : "正在删除文件"}
             </h2>
             <div className="fm-progress">
               <div className="fm-progress__row">
@@ -589,7 +661,11 @@ function RemotePaneLoaded({
               <div className="fm-progress__current" title={batchProgress.current}>
                 正在处理：{batchProgress.current}
               </div>
-              <p className="modal__hint">目录会递归删除，删除期间请不要关闭窗口。</p>
+              <p className="modal__hint">
+                {batchProgress.kind === "copy"
+                  ? "文件夹会逐层复制，复制期间请不要关闭窗口。"
+                  : "目录会递归删除，删除期间请不要关闭窗口。"}
+              </p>
             </div>
           </div>
         </div>
